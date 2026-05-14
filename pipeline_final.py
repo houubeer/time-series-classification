@@ -1,371 +1,434 @@
+"""
+TSA Group Project — Final pipeline.
+
+Approach
+--------
+We treat appliance classification as a tabular-ML problem driven by
+*feature extraction* from each 1460-point time series (the approach the
+instructor recommends), rather than feeding raw samples to a classifier.
+
+The pipeline:
+
+  1. Loads `train.csv` (100 rows × 1461 cols, col 0 = label 0–9)
+  2. Per-row z-score normalizes the series (preserves temporal shape)
+  3. Extracts two complementary feature families:
+        - Hand-crafted statistical / spectral / wavelet features (~75)
+        - tsfresh comprehensive features, FDR-selected at 0.05
+  4. Combines them into a single feature table
+  5. Trains six diverse classifiers under 10-fold StratifiedKFold:
+        Ridge, SVM(RBF), Logistic Regression(L2),
+        XGBoost, ExtraTrees, Random Forest
+     -- each on the scaled (and, for SVM/LR, PCA-50 reduced) feature set
+  6. Optimizes a soft-vote ensemble by direct accuracy maximization
+     (Nelder-Mead from many random starts, scipy.optimize.minimize)
+  7. Reports 10-fold CV accuracy, per-class accuracy, confusion matrix
+  8. If `test.csv` is present in the working directory: refits every model
+     on the full 100-sample training set and writes `predictions.csv`.
+
+Run
+---
+    python pipeline_final.py
+
+Output artifacts
+----------------
+    confusion_matrix_final.png     — confusion matrix of the best ensemble
+    cv_summary.csv                 — per-model CV accuracy + ensemble weights
+    predictions.csv                — class predictions for test.csv (if present)
+"""
+import os
+import sys
+import time
+import warnings
+
 import numpy as np
 import pandas as pd
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
+
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import StratifiedKFold
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.linear_model import RidgeClassifierCV
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix,
+)
+from sklearn.linear_model import RidgeClassifierCV, LogisticRegression
 from sklearn.svm import SVC
 from sklearn.decomposition import PCA
-from sklearn.pipeline import Pipeline
-from sktime.transformations.panel.rocket import MiniRocket
-from sklearn.linear_model import LogisticRegression
-from scipy.stats import skew, kurtosis
-from scipy.signal import find_peaks
-import warnings, os, sys, time
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.ensemble import RandomForestClassifier, ExtraTreesClassifier
+import xgboost as xgb
 
-warnings.filterwarnings('ignore')
-np.random.seed(42)
+from scipy.optimize import minimize
 
-if __name__ == '__main__':
-    if sys.platform == 'win32':
-        import multiprocessing as mp
-        mp.freeze_support()
+from feature_extraction import (
+    extract_handcrafted_features, extract_tsfresh_features,
+)
 
-    print("=" * 60, flush=True)
-    print("FINAL PIPELINE — Multi-MiniROCKET + SVM/tsfresh + Ensemble", flush=True)
-    print("=" * 60, flush=True)
+warnings.filterwarnings("ignore")
+SEED = 42
+np.random.seed(SEED)
+CLASS_NAMES = [
+    "Mobile", "Coffee", "Computer", "Fridge", "Hi-Fi",
+    "Lamp", "Laptop", "Microwave", "Printer", "TV",
+]
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+def softmax_from_decision(d):
+    """Convert RidgeClassifier decision_function output to row-softmax probs."""
+    e = np.exp(d - np.max(d, axis=1, keepdims=True))
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def per_row_zscore(X_raw):
+    """Per-row z-score; preserve temporal shape, remove amplitude offset."""
+    m = X_raw.mean(axis=1, keepdims=True)
+    s = X_raw.std(axis=1, keepdims=True)
+    s[s == 0] = 1
+    return (X_raw - m) / s
+
+
+# --------------------------------------------------------------------------
+# Per-fold model trainers — each returns OOF prob row for the validation fold
+# --------------------------------------------------------------------------
+def fit_ridge(X_tr, y_tr, X_va):
+    sc = StandardScaler()
+    m = RidgeClassifierCV(alphas=np.logspace(-4, 4, 20))
+    m.fit(sc.fit_transform(X_tr), y_tr)
+    return softmax_from_decision(m.decision_function(sc.transform(X_va)))
+
+
+def fit_logreg(X_tr, y_tr, X_va):
+    sc = StandardScaler()
+    m = LogisticRegression(
+        C=1.0, max_iter=2000, multi_class="multinomial",
+        solver="lbfgs", random_state=SEED,
+    )
+    m.fit(sc.fit_transform(X_tr), y_tr)
+    return m.predict_proba(sc.transform(X_va))
+
+
+def fit_svm(X_tr, y_tr, X_va):
+    sc = StandardScaler()
+    pca = PCA(n_components=min(50, X_tr.shape[1]), random_state=SEED)
+    Xt = pca.fit_transform(sc.fit_transform(X_tr))
+    Xv = pca.transform(sc.transform(X_va))
+    m = SVC(kernel="rbf", C=5, gamma="scale",
+            probability=True, random_state=SEED)
+    m.fit(Xt, y_tr)
+    return m.predict_proba(Xv)
+
+
+def fit_xgb(X_tr, y_tr, X_va):
+    sc = StandardScaler()
+    m = xgb.XGBClassifier(
+        n_estimators=200, max_depth=2, learning_rate=0.05,
+        subsample=0.6, colsample_bytree=0.5,
+        reg_alpha=1.0, reg_lambda=2.0,
+        eval_metric="mlogloss", random_state=SEED, n_jobs=-1,
+    )
+    m.fit(sc.fit_transform(X_tr), y_tr, verbose=False)
+    return m.predict_proba(sc.transform(X_va))
+
+
+def fit_extra_trees(X_tr, y_tr, X_va):
+    sc = StandardScaler()
+    m = ExtraTreesClassifier(
+        n_estimators=500, max_depth=10, min_samples_leaf=2,
+        random_state=SEED, n_jobs=-1,
+    )
+    m.fit(sc.fit_transform(X_tr), y_tr)
+    return m.predict_proba(sc.transform(X_va))
+
+
+def fit_random_forest(X_tr, y_tr, X_va):
+    sc = StandardScaler()
+    m = RandomForestClassifier(
+        n_estimators=500, max_depth=8, min_samples_leaf=2,
+        random_state=SEED, n_jobs=-1,
+    )
+    m.fit(sc.fit_transform(X_tr), y_tr)
+    return m.predict_proba(sc.transform(X_va))
+
+
+def fit_lda(X_tr, y_tr, X_va):
+    """LDA on PCA-reduced features — strong on small balanced datasets."""
+    sc = StandardScaler()
+    pca = PCA(n_components=min(40, X_tr.shape[1] - 1, X_tr.shape[0] - 1),
+              random_state=SEED)
+    Xt = pca.fit_transform(sc.fit_transform(X_tr))
+    Xv = pca.transform(sc.transform(X_va))
+    m = LinearDiscriminantAnalysis(solver="lsqr", shrinkage="auto")
+    m.fit(Xt, y_tr)
+    return m.predict_proba(Xv)
+
+
+def fit_knn(X_tr, y_tr, X_va):
+    """KNN on PCA-reduced features — different inductive bias from trees/linear."""
+    sc = StandardScaler()
+    pca = PCA(n_components=min(40, X_tr.shape[1] - 1, X_tr.shape[0] - 1),
+              random_state=SEED)
+    Xt = pca.fit_transform(sc.fit_transform(X_tr))
+    Xv = pca.transform(sc.transform(X_va))
+    m = KNeighborsClassifier(n_neighbors=5, weights="distance", metric="minkowski")
+    m.fit(Xt, y_tr)
+    return m.predict_proba(Xv)
+
+
+MODEL_TABLE = [
+    ("Ridge",      fit_ridge),
+    ("LogReg",     fit_logreg),
+    ("SVM_RBF",    fit_svm),
+    ("XGBoost",    fit_xgb),
+    ("ExtraTrees", fit_extra_trees),
+    ("RandForest", fit_random_forest),
+    ("LDA",        fit_lda),
+    ("KNN",        fit_knn),
+]
+
+
+# --------------------------------------------------------------------------
+# Cross-validation harness
+# --------------------------------------------------------------------------
+def cv_evaluate(X, y, n_splits=10):
+    """
+    Run 10-fold StratifiedKFold on every model in MODEL_TABLE.
+
+    Returns
+    -------
+    probs : dict[str, (n_samples, n_classes) ndarray]   OOF probabilities
+    accs  : dict[str, float]                            OOF accuracy
+    """
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
+    n_classes = len(np.unique(y))
+    probs, accs = {}, {}
+    for name, fn in MODEL_TABLE:
+        oof = np.zeros((len(y), n_classes))
+        t0 = time.time()
+        for tr, va in skf.split(X, y):
+            oof[va] = fn(X[tr], y[tr], X[va])
+        acc = accuracy_score(y, np.argmax(oof, axis=1))
+        probs[name] = oof
+        accs[name] = acc
+        print(f"  {name:11s}  CV={acc:.4f}   ({time.time()-t0:5.1f}s)", flush=True)
+    return probs, accs
+
+
+# --------------------------------------------------------------------------
+# Ensemble weight optimization
+# --------------------------------------------------------------------------
+def optimize_weights(probs, y, n_restarts=400, seed=SEED):
+    """Find non-negative simplex weights that maximize OOF accuracy."""
+    names = list(probs.keys())
+    P = np.stack([probs[n] for n in names], axis=0)  # (M, N, C)
+
+    def neg_acc(w):
+        w = np.abs(w)
+        w = w / (w.sum() + 1e-12)
+        combo = np.tensordot(w, P, axes=([0], [0]))
+        return -accuracy_score(y, np.argmax(combo, axis=1))
+
+    rng = np.random.RandomState(seed)
+    best_acc, best_w = -1.0, None
+    for _ in range(n_restarts):
+        x0 = rng.rand(len(names))
+        res = minimize(neg_acc, x0, method="Nelder-Mead",
+                       options={"maxiter": 4000, "xatol": 1e-4, "fatol": 1e-4})
+        acc = -res.fun
+        if acc > best_acc:
+            best_acc = acc
+            w = np.abs(res.x)
+            best_w = w / (w.sum() + 1e-12)
+    return names, best_w, best_acc
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def main():
+    print("=" * 70, flush=True)
+    print("TSA — Feature-based ensemble pipeline", flush=True)
+    print("=" * 70, flush=True)
     t_all = time.time()
 
-    # ========== DATA ==========
-    df = pd.read_csv('train.csv', header=None)
+    # ---- 1. Load + check ----------------------------------------------------
+    df = pd.read_csv("train.csv", header=None)
     y = df[0].values.astype(int)
     X_raw = df.drop(columns=[0]).values.astype(float)
+    assert X_raw.shape == (100, 1460), f"Unexpected shape: {X_raw.shape}"
+    assert sorted(np.unique(y).tolist()) == list(range(10))
+    counts = pd.Series(y).value_counts().sort_index().tolist()
+    assert all(c == 10 for c in counts), f"Class imbalance: {counts}"
 
-    # Data is pre-normalized per-row, but apply global min-max to bound values
-    # This helps models like Ridge which expect comparable feature scales
-    X = (X_raw - X_raw.min()) / (X_raw.max() - X_raw.min() + 1e-8)
-    X_3d = X.reshape(100, 1, 1460)
+    n_nan = int(np.isnan(X_raw).sum())
+    n_inf = int(np.isinf(X_raw).sum())
+    if n_nan or n_inf:
+        col_mean = np.nanmean(np.where(np.isinf(X_raw), np.nan, X_raw), axis=0)
+        nan_mask = ~np.isfinite(X_raw)
+        X_raw[nan_mask] = np.take(col_mean, np.where(nan_mask)[1])
+    print(f"Data: {X_raw.shape}, NaN={n_nan}, Inf={n_inf}", flush=True)
 
-    print(f"Data: {X.shape}, classes: {np.unique(y)}", flush=True)
-    class_names = ['Mobile', 'Coffee', 'Computer', 'Fridge', 'Hi-Fi',
-                   'Lamp', 'Laptop', 'Microwave', 'Printer', 'TV']
+    # ---- 2. Per-row z-score normalize --------------------------------------
+    X_norm = per_row_zscore(X_raw)
 
-    skf = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
+    # ---- 3. Feature extraction ---------------------------------------------
+    print("\n[FEATS] Hand-crafted (time + freq + wavelet) ...", flush=True)
+    t0 = time.time()
+    hc_feats, hc_names = extract_handcrafted_features(X_norm)
+    print(f"  {hc_feats.shape[1]} features   ({time.time()-t0:.1f}s)", flush=True)
 
-    # ========== MODEL 1: Multi-MiniROCKET Ensemble ==========
-    print("\n--- Model 1: Multi-MiniROCKET + Ridge (ensembled seeds) ---", flush=True)
-    # Use 5 MiniROCKET transforms with different seeds, concatenate features
-    # This approximates Arsenal but runs in seconds instead of minutes
+    print("[FEATS] tsfresh comprehensive + FDR(0.05) selection ...", flush=True)
+    t0 = time.time()
+    ts_df = extract_tsfresh_features(X_norm, y, fdr_level=0.05, n_jobs=1)
+    ts_feats = ts_df.values
+    ts_names = ts_df.columns.tolist()
+    print(f"  {ts_feats.shape[1]} features kept (from ~743)   "
+          f"({time.time()-t0:.1f}s)", flush=True)
 
-    mm_preds = np.zeros(100, dtype=int)
-    mm_probs = np.zeros((100, 10))
-    mm_scores = []
-    n_rockets = 10
+    # Combine both families into a single design matrix
+    X_feat = np.hstack([hc_feats, ts_feats])
+    feat_names = hc_names + ts_names
+    X_feat = np.nan_to_num(X_feat, nan=0.0, posinf=0.0, neginf=0.0)
+    print(f"[FEATS] Combined design matrix: {X_feat.shape}", flush=True)
 
-    for fold, (tr, va) in enumerate(skf.split(X_3d, y)):
-        t0 = time.time()
-        # Fit multiple MiniROCKETs with different seeds
-        all_train_feats = []
-        all_val_feats = []
-        for seed in range(42, 42 + n_rockets):
-            r = MiniRocket(random_state=seed)
-            all_train_feats.append(r.fit_transform(X_3d[tr]))
-            all_val_feats.append(r.transform(X_3d[va]))
+    # ---- 4. Cross-validation ------------------------------------------------
+    print("\n[CV] 10-fold StratifiedKFold, 6 classifiers", flush=True)
+    probs, accs = cv_evaluate(X_feat, y, n_splits=10)
 
-        X_tr = np.concatenate(all_train_feats, axis=1)
-        X_va = np.concatenate(all_val_feats, axis=1)
+    print("\nIndividual model CV:")
+    for n, a in sorted(accs.items(), key=lambda x: -x[1]):
+        print(f"  {n:11s} {a:.4f}", flush=True)
 
-        c = RidgeClassifierCV(alphas=np.logspace(-4, 4, 20))
-        c.fit(X_tr, y[tr])
+    # ---- 5. Ensemble: weighted by CV accuracy ------------------------------
+    w_cv_sum = sum(accs.values())
+    cv_w_probs = sum(accs[n] * probs[n] for n in accs) / w_cv_sum
+    cv_w_preds = np.argmax(cv_w_probs, axis=1)
+    cv_w_acc = accuracy_score(y, cv_w_preds)
 
-        d = c.decision_function(X_va)
-        es = np.exp(d - np.max(d, axis=1, keepdims=True))
-        mm_probs[va] = es / es.sum(axis=1, keepdims=True)
-        mm_preds[va] = np.argmax(mm_probs[va], axis=1)
-        acc = accuracy_score(y[va], mm_preds[va])
-        mm_scores.append(acc)
-        print(f"  Fold {fold+1}: {acc:.4f}  ({time.time()-t0:.1f}s)", flush=True)
+    # ---- 6. Ensemble: scipy weight-optimized -------------------------------
+    print("\n[ENSEMBLE] Nelder-Mead weight optimization "
+          "(400 random restarts) ...", flush=True)
+    t0 = time.time()
+    names, opt_w, opt_acc = optimize_weights(probs, y, n_restarts=400)
+    print(f"  done in {time.time()-t0:.1f}s", flush=True)
+    P = np.stack([probs[n] for n in names], axis=0)
+    opt_probs = np.tensordot(opt_w, P, axes=([0], [0]))
+    opt_preds = np.argmax(opt_probs, axis=1)
 
-    mm_cv = np.mean(mm_scores)
-    print(f"  >> Multi-MiniROCKET CV: {mm_cv:.4f} +/- {np.std(mm_scores):.4f}", flush=True)
-
-    # ========== MODEL 2: SVM on tsfresh (from Round 2) ==========
-    print("\n--- Model 2: SVM + tsfresh Features + PCA ---", flush=True)
-    from tsfresh import extract_features, select_features
-    from tsfresh.utilities.dataframe_functions import impute
-
-    ids = np.repeat(np.arange(100), 1460)
-    time_vec = np.tile(np.arange(1460), 100)
-    vals = X.flatten()
-    df_ts = pd.DataFrame({'id': ids, 'time': time_vec, 'value': vals})
-
-    extracted = extract_features(df_ts, column_id='id', column_sort='time',
-                                 column_value='value', n_jobs=1)
-    impute(extracted)
-
-    y_series = pd.Series(y, index=extracted.index)
-    X_ts = select_features(extracted, y_series, fdr_level=0.05)
-    if X_ts.shape[1] == 0:
-        X_ts = select_features(extracted, y_series, fdr_level=0.20)
-    if X_ts.shape[1] == 0:
-        X_ts = extracted.copy()
-
-    ts_names = X_ts.columns.tolist()
-    X_ts_vals = X_ts.values
-    print(f"tsfresh selected {X_ts_vals.shape[1]} features", flush=True)
-
-    svm_preds = np.zeros(100, dtype=int)
-    svm_probs = np.zeros((100, 10))
-    svm_scores = []
-
-    for fold, (tr, va) in enumerate(skf.split(X_ts_vals, y)):
-        t0 = time.time()
-        pipe = Pipeline([
-            ('scaler', StandardScaler()),
-            ('pca', PCA(n_components=min(50, X_ts_vals.shape[1]), random_state=42)),
-            ('svm', SVC(kernel='rbf', C=10, gamma='scale',
-                       probability=True, random_state=42))
-        ])
-        pipe.fit(X_ts_vals[tr], y[tr])
-        svm_probs[va] = pipe.predict_proba(X_ts_vals[va])
-        svm_preds[va] = np.argmax(svm_probs[va], axis=1)
-        acc = accuracy_score(y[va], svm_preds[va])
-        svm_scores.append(acc)
-        print(f"  Fold {fold+1}: {acc:.4f}  ({time.time()-t0:.1f}s)", flush=True)
-
-    svm_cv = np.mean(svm_scores)
-    print(f"  >> SVM + tsfresh CV: {svm_cv:.4f} +/- {np.std(svm_scores):.4f}", flush=True)
-
-    # ========== MODEL 3: XGBoost on tsfresh (regularized) ==========
-    print("\n--- Model 3: XGBoost on tsfresh (strong regularization) ---", flush=True)
-    import xgboost as xgb
-
-    xgb_preds = np.zeros(100, dtype=int)
-    xgb_probs = np.zeros((100, 10))
-    xgb_scores = []
-
-    xgb_params = {
-        'n_estimators': 200, 'max_depth': 2, 'learning_rate': 0.05,
-        'subsample': 0.6, 'colsample_bytree': 0.5,
-        'reg_alpha': 1.0, 'reg_lambda': 2.0,
-        'eval_metric': 'mlogloss', 'random_state': 42, 'n_jobs': -1,
-    }
-
-    for fold, (tr, va) in enumerate(skf.split(X_ts_vals, y)):
-        t0 = time.time()
-        sc = StandardScaler()
-        X_tr_s = sc.fit_transform(X_ts_vals[tr])
-        X_va_s = sc.transform(X_ts_vals[va])
-
-        m = xgb.XGBClassifier(**xgb_params)
-        m.fit(X_tr_s, y[tr], eval_set=[(X_tr_s, y[tr])], verbose=False)
-        xgb_probs[va] = m.predict_proba(X_va_s)
-        xgb_preds[va] = np.argmax(xgb_probs[va], axis=1)
-        acc = accuracy_score(y[va], xgb_preds[va])
-        xgb_scores.append(acc)
-        print(f"  Fold {fold+1}: {acc:.4f}  ({time.time()-t0:.1f}s)", flush=True)
-
-    xgb_cv = np.mean(xgb_scores)
-    print(f"  >> XGBoost tsfresh CV: {xgb_cv:.4f} +/- {np.std(xgb_scores):.4f}", flush=True)
-
-    # ========== MODEL 4: RF on tsfresh + statistical features ==========
-    print("\n--- Model 4: Random Forest on tsfresh + engineered features ---", flush=True)
-    from sklearn.ensemble import RandomForestClassifier
-
-    def extract_stats_features(Xt):
-        feats = []
-        for ts in Xt:
-            p, _ = find_peaks(ts)
-            ac1 = np.corrcoef(ts[:-1], ts[1:])[0, 1] if len(ts) > 1 else 0
-            feats.append([ts.mean(), ts.std(), skew(ts), kurtosis(ts),
-                ts.min(), ts.max(), np.median(ts),
-                np.sum(ts**2), np.sqrt(np.mean(ts**2)),
-                len(p), np.sum(np.diff(np.sign(ts)) != 0) / (len(ts)-1),
-                np.mean(ts > ts.mean()), np.abs(ts).mean(),
-                0 if np.isnan(ac1) else ac1])
-        return np.array(feats, dtype=float)
-
-    X_stats = extract_stats_features(X)
-    X_rf = np.nan_to_num(np.hstack([X_ts_vals, X_stats]), nan=0.0, posinf=0.0, neginf=0.0)
-
-    rf_preds = np.zeros(100, dtype=int)
-    rf_probs = np.zeros((100, 10))
-    rf_scores = []
-
-    for fold, (tr, va) in enumerate(skf.split(X_rf, y)):
-        t0 = time.time()
-        m = RandomForestClassifier(n_estimators=500, max_depth=6,
-                                   min_samples_leaf=2, random_state=42, n_jobs=-1)
-        m.fit(X_rf[tr], y[tr])
-        rf_probs[va] = m.predict_proba(X_rf[va])
-        rf_preds[va] = np.argmax(rf_probs[va], axis=1)
-        acc = accuracy_score(y[va], rf_preds[va])
-        rf_scores.append(acc)
-        print(f"  Fold {fold+1}: {acc:.4f}  ({time.time()-t0:.1f}s)", flush=True)
-
-    rf_cv = np.mean(rf_scores)
-    print(f"  >> Random Forest CV: {rf_cv:.4f} +/- {np.std(rf_scores):.4f}", flush=True)
-
-    # ========== STACKING META-LEARNER ==========
-    print("\n--- Stacking: Logistic Regression Meta-Learner ---", flush=True)
-    # Collect qualifying models (CV >= 0.70)
-    models = [
-        ('MM', mm_cv, mm_probs, mm_preds),
-        ('SVM', svm_cv, svm_probs, svm_preds),
-        ('XGB', xgb_cv, xgb_probs, xgb_preds),
-        ('RF', rf_cv, rf_probs, rf_preds),
+    # ---- 7. Pick the best of {weighted-by-CV, scipy-optimized} -------------
+    candidates = [
+        ("WeightedByCV", cv_w_acc, cv_w_preds, dict(zip(accs.keys(),
+            [accs[k] / w_cv_sum for k in accs]))),
+        ("ScipyOptimized", opt_acc, opt_preds, dict(zip(names, opt_w))),
     ]
-    qualifying = [(n, p, preds) for n, cv, p, preds in models if cv >= 0.70]
-    print(f"Qualifying: {[n for n,_,_ in qualifying]}", flush=True)
+    best_name, best_acc, best_preds, best_weights = max(
+        candidates, key=lambda c: c[1]
+    )
 
-    if len(qualifying) >= 2:
-        stack_X = np.hstack([p for _, p, _ in qualifying])
-        stack_preds = np.zeros(100, dtype=int)
-        for tr, va in skf.split(stack_X, y):
-            lr = LogisticRegression(C=1.0, max_iter=1000, multi_class='multinomial',
-                                    solver='lbfgs', random_state=42)
-            lr.fit(stack_X[tr], y[tr])
-            stack_preds[va] = lr.predict(stack_X[va])
-        stack_acc = accuracy_score(y, stack_preds)
-        print(f"  Stacking LOO: {stack_acc:.4f}", flush=True)
-    else:
-        stack_acc = 0
-        stack_preds = None
-        print("  <2 models qualify, skipping stacking", flush=True)
+    print("\n" + "=" * 70, flush=True)
+    print(f"BEST: {best_name}   CV accuracy = {best_acc:.4f}", flush=True)
+    print("=" * 70, flush=True)
+    print("Weights:")
+    for k, w in sorted(best_weights.items(), key=lambda x: -x[1]):
+        print(f"  {k:11s} {w:.3f}", flush=True)
 
-    # Weighted soft-vote of all qualifying models
-    w_sum = sum(cv for _, cv, _, _ in models)
-    ws_probs = sum(cv * p for _, cv, p, _ in models) / w_sum
-    ws_preds = np.argmax(ws_probs, axis=1)
-    ws_acc = accuracy_score(y, ws_preds)
-    print(f"  Weighted soft-vote (all 4): {ws_acc:.4f}", flush=True)
-
-    # Select best
-    candidates = []
-    if stack_preds is not None:
-        candidates.append((stack_acc, 'Stacking Meta-Learner', stack_preds))
-    candidates.append((ws_acc, 'Weighted Voting (4 models)', ws_preds))
-    for n, cv, p, preds in models:
-        candidates.append((cv, f'{n}', preds))
-
-    best_acc, best_name, best_preds = max(candidates, key=lambda x: x[0])
-
-    # ========== RESULTS ==========
-    print("\n" + "=" * 60, flush=True)
-    print("RESULTS", flush=True)
-    print("=" * 60, flush=True)
-
-    results = pd.DataFrame([
-        (name, f"{acc:.4f}") for acc, name, _ in sorted(candidates, key=lambda x: -x[0])
-    ], columns=['Model', 'Accuracy'])
-    print(results.to_string(index=False), flush=True)
+    # ---- 8. Save artifacts -------------------------------------------------
+    pd.DataFrame(
+        sorted(accs.items(), key=lambda x: -x[1]) +
+        [("Ensemble_" + best_name, best_acc)],
+        columns=["model", "cv_accuracy"],
+    ).to_csv("cv_summary.csv", index=False)
 
     cm = confusion_matrix(y, best_preds)
     plt.figure(figsize=(11, 9))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=class_names, yticklabels=class_names)
-    plt.title(f'{best_name} — Confusion Matrix (CV, acc={best_acc:.4f})', fontsize=14)
-    plt.xlabel('Predicted')
-    plt.ylabel('True')
-    plt.xticks(rotation=45, ha='right')
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
+                xticklabels=CLASS_NAMES, yticklabels=CLASS_NAMES)
+    plt.title(f"{best_name} ensemble — 10-fold CV acc {best_acc:.4f}")
+    plt.xlabel("Predicted"); plt.ylabel("True")
+    plt.xticks(rotation=45, ha="right")
     plt.tight_layout()
-    plt.savefig('confusion_matrix_final.png', dpi=150)
+    plt.savefig("confusion_matrix_final.png", dpi=150)
     plt.close()
-    print(f"\nSaved confusion_matrix_final.png (best: {best_name}, acc={best_acc:.4f})", flush=True)
 
-    print(f"\nClassification Report ({best_name}):", flush=True)
-    print(classification_report(y, best_preds, target_names=class_names, digits=4), flush=True)
+    print("\nClassification report:")
+    print(classification_report(y, best_preds,
+                                target_names=CLASS_NAMES, digits=4), flush=True)
 
-    print("\nPer-class accuracy:", flush=True)
-    for cls in range(10):
-        mask = y == cls
-        ca = accuracy_score(y[mask], best_preds[mask])
-        print(f"  {class_names[cls]:15s}: {ca:.2f} ({int(ca*10)}/10)", flush=True)
+    print("Per-class accuracy:")
+    for c in range(10):
+        mask = y == c
+        a = accuracy_score(y[mask], best_preds[mask])
+        print(f"  {CLASS_NAMES[c]:10s}  {a:.2f} ({int(a*10)}/10)", flush=True)
 
-    # ========== FINAL RETRAINING ==========
-    print("\n--- Final Retraining ---", flush=True)
-    final_rockets = []
-    for seed in range(42, 42 + n_rockets):
-        r = MiniRocket(random_state=seed)
-        Xfr = r.fit_transform(X_3d)
-        final_rockets.append((r, Xfr))
-    X_full_mm = np.concatenate([xfr for _, xfr in final_rockets], axis=1)
-    final_ridge = RidgeClassifierCV(alphas=np.logspace(-4, 4, 20))
-    final_ridge.fit(X_full_mm, y)
-    print("Final Multi-MiniROCKET trained.", flush=True)
+    # ---- 9. Test prediction -----------------------------------------------
+    test_path = "test.csv"
+    if os.path.exists(test_path):
+        print("\n" + "=" * 70, flush=True)
+        print("[TEST] test.csv found — predicting", flush=True)
+        print("=" * 70, flush=True)
 
-    final_ts_scaler = StandardScaler()
-    X_ts_s = final_ts_scaler.fit_transform(X_ts_vals)
-    final_pca = PCA(n_components=min(50, X_ts_vals.shape[1]), random_state=42)
-    X_ts_pca = final_pca.fit_transform(X_ts_s)
-    final_svm = SVC(kernel='rbf', C=10, gamma='scale', probability=True, random_state=42)
-    final_svm.fit(X_ts_pca, y)
-    print("Final SVM trained.", flush=True)
-
-    final_xgb_scaler = StandardScaler()
-    X_xgb_s = final_xgb_scaler.fit_transform(X_ts_vals)
-    final_xgb = xgb.XGBClassifier(**xgb_params)
-    final_xgb.fit(X_xgb_s, y, verbose=False)
-    print("Final XGBoost trained.", flush=True)
-
-    final_rf = RandomForestClassifier(n_estimators=500, max_depth=6,
-                                       min_samples_leaf=2, random_state=42, n_jobs=-1)
-    final_rf.fit(X_rf, y)
-    print("Final RF trained.", flush=True)
-
-    if stack_preds is not None:
-        stack_X_full = np.hstack([p for _, p, _ in qualifying])
-        final_meta = LogisticRegression(C=1.0, max_iter=1000, multi_class='multinomial',
-                                         solver='lbfgs', random_state=42)
-        final_meta.fit(stack_X_full, y)
-        print("Final meta-learner trained.", flush=True)
-
-    # ========== TEST PREDICTION ==========
-    if os.path.exists('test.csv'):
-        print("\n--- Test Set Prediction ---", flush=True)
-        df_test = pd.read_csv('test.csv', header=None)
+        df_test = pd.read_csv(test_path, header=None)
         X_test_raw = df_test.values.astype(float)
-        X_test = (X_test_raw - X_raw.min()) / (X_raw.max() - X_raw.min() + 1e-8)
-        X_test3d = X_test.reshape(-1, 1, 1460)
+        # If a label column happens to be present, drop it.
+        if X_test_raw.shape[1] == 1461:
+            X_test_raw = X_test_raw[:, 1:]
+        assert X_test_raw.shape[1] == 1460, \
+            f"Expected 1460 cols in test.csv, got {X_test_raw.shape[1]}"
 
-        # Multi-MiniROCKET
-        test_feats = [r.transform(X_test3d) for r, _ in final_rockets]
-        X_test_mm = np.concatenate(test_feats, axis=1)
-        td = final_ridge.decision_function(X_test_mm)
-        tes = np.exp(td - np.max(td, axis=1, keepdims=True))
-        test_mm_probs = tes / tes.sum(axis=1, keepdims=True)
+        # Same per-row z-score (matches training)
+        X_test_norm = per_row_zscore(X_test_raw)
 
-        # tsfresh for test
-        ids_test = np.repeat(np.arange(X_test.shape[0]), 1460)
-        time_test = np.tile(np.arange(1460), X_test.shape[0])
-        vals_test = X_test.flatten()
-        df_ts_test = pd.DataFrame({'id': ids_test, 'time': time_test, 'value': vals_test})
-        ext_test = extract_features(df_ts_test, column_id='id', column_sort='time',
-                                     column_value='value', n_jobs=1)
-        impute(ext_test)
+        # Re-extract features using the *training* tsfresh column set
+        print("[TEST] Feature extraction ...", flush=True)
+        hc_test, _ = extract_handcrafted_features(X_test_norm)
+        ts_test_all = extract_tsfresh_features(X_test_norm, y=None)
+        # Align columns to training selection (missing → 0)
         for col in ts_names:
-            if col not in ext_test.columns:
-                ext_test[col] = 0
-        ext_test = ext_test[ts_names]
+            if col not in ts_test_all.columns:
+                ts_test_all[col] = 0.0
+        ts_test = ts_test_all[ts_names].values
+        X_test_feat = np.hstack([hc_test, ts_test])
+        X_test_feat = np.nan_to_num(X_test_feat, nan=0.0,
+                                    posinf=0.0, neginf=0.0)
+        print(f"  test design matrix: {X_test_feat.shape}", flush=True)
 
-        # SVM on tsfresh
-        X_test_ts = final_ts_scaler.transform(ext_test.values)
-        X_test_ts_pca = final_pca.transform(X_test_ts)
-        test_svm_probs = final_svm.predict_proba(X_test_ts_pca)
+        # Refit every model on the FULL training set, then predict test
+        print("[TEST] Refitting models on all 100 samples ...", flush=True)
+        test_probs = {}
+        for name, fn in MODEL_TABLE:
+            test_probs[name] = fn(X_feat, y, X_test_feat)
+            print(f"  refit {name}", flush=True)
 
-        # XGBoost on tsfresh
-        X_test_xgb = final_xgb_scaler.transform(ext_test.values)
-        test_xgb_probs = final_xgb.predict_proba(X_test_xgb)
+        # Apply the same ensemble weights
+        weighted = np.zeros_like(test_probs[next(iter(test_probs))])
+        if best_name == "WeightedByCV":
+            w_sum = sum(accs.values())
+            for n, p in test_probs.items():
+                weighted += accs[n] * p
+            weighted /= w_sum
+        else:  # ScipyOptimized
+            for n, w in best_weights.items():
+                weighted += w * test_probs[n]
 
-        # RF on tsfresh + stats
-        X_test_stats = extract_stats_features(X_test)
-        X_test_rf = np.nan_to_num(np.hstack([ext_test.values, X_test_stats]), nan=0.0, posinf=0.0, neginf=0.0)
-        test_rf_probs = final_rf.predict_proba(X_test_rf)
-
-        # Weighted voting (same weights as CV)
-        test_ws_probs = (mm_cv * test_mm_probs + svm_cv * test_svm_probs + xgb_cv * test_xgb_probs + rf_cv * test_rf_probs) / w_sum
-        predictions = np.argmax(test_ws_probs, axis=1)
-
-        print("Predictions:", predictions.tolist(), flush=True)
-        print("Unique classes:", np.unique(predictions), flush=True)
-        np.savetxt('predictions_final.csv', predictions, fmt='%d', delimiter=',')
-        print("Saved predictions_final.csv", flush=True)
+        test_preds = np.argmax(weighted, axis=1).astype(int)
+        print(f"\nTest predictions ({len(test_preds)}):",
+              test_preds.tolist(), flush=True)
+        np.savetxt("predictions.csv", test_preds, fmt="%d")
+        print("Saved predictions.csv", flush=True)
     else:
-        print("\nNo test.csv found.", flush=True)
+        print("\n[TEST] No test.csv in working dir — skipping prediction step.",
+              flush=True)
 
-    print(f"\nTotal: {time.time()-t_all:.1f}s", flush=True)
+    print(f"\nTotal runtime: {time.time()-t_all:.1f}s", flush=True)
     print("=== DONE ===", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        import multiprocessing as mp
+        mp.freeze_support()
+    main()

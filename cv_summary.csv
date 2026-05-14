@@ -1,0 +1,10 @@
+model,cv_accuracy
+SVM_RBF,0.79
+XGBoost,0.78
+Ridge,0.76
+ExtraTrees,0.75
+LogReg,0.73
+RandForest,0.7
+KNN,0.7
+LDA,0.69
+Ensemble_ScipyOptimized,0.82
